@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Vanish demo</title>
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #111318; color: #e6e8ee; font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 20px; }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  #stage { position: relative; background: #000; border-radius: 8px; overflow: hidden; }
+  canvas#out { display: block; width: 100%; height: auto; }
+  #status { margin: 12px 0; padding: 10px 14px; background: #1c1f27; border-radius: 6px; font-weight: 600; }
+  #status small { font-weight: 400; color: #9aa1b2; margin-left: 10px; }
+  #camState { margin: -4px 0 12px; padding: 8px 14px; background: #1c1f27; border-radius: 6px; color: #9aa1b2; }
+  #camState.on { color: #7ddc9a; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button, select { font: inherit; color: inherit; background: #262a35; border: 1px solid #3a4050; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+  button:hover { background: #303646; }
+  kbd { background: #262a35; border: 1px solid #3a4050; border-radius: 4px; padding: 0 5px; font-size: 13px; }
+  p.hint { color: #9aa1b2; }
+  /* Clean mode: only the picture, for OBS window capture */
+  body.clean main { max-width: none; padding: 0; }
+  body.clean h1, body.clean #status, body.clean #camState, body.clean .row, body.clean p.hint { display: none; }
+  body.clean #stage { border-radius: 0; height: 100vh; display: flex; align-items: center; justify-content: center; }
+  body.clean canvas#out { width: auto; height: auto; max-width: 100vw; max-height: 100vh; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Vanish demo</h1>
+  <div id="stage"><canvas id="out" width="1280" height="720"></canvas></div>
+  <div id="status">Loading models…</div>
+  <div id="camState">Virtual camera: checking…</div>
+  <div class="row">
+    <button id="btnToggle">Vanish / reappear <kbd>Space</kbd></button>
+    <button id="btnBg">Recapture background <kbd>B</kbd></button>
+    <button id="btnClean">Clean output <kbd>C</kbd></button>
+    <select id="cam" title="Camera"></select>
+  </div>
+  <p class="hint">1. Step out of the picture so the empty room can be captured.
+    2. Step back in. 3. Press your palms together at your chest and hold for a moment to vanish; do it again to come back.
+    Everything runs in this browser tab. No video leaves your computer.</p>
+</main>
+<video id="cam-video" playsinline muted style="display:none"></video>
+
+<script type="module">
+import { FilesetResolver, ImageSegmenter, HandLandmarker } from './vendor/vision_bundle.mjs';
+
+const W = 1280, H = 720;
+const video = document.getElementById('cam-video');
+const out = document.getElementById('out');
+const ctx = out.getContext('2d');
+const statusEl = document.getElementById('status');
+
+// Offscreen canvases
+const bgCanvas = Object.assign(document.createElement('canvas'), { width: W, height: H }); // empty-room plate
+const bgCtx = bgCanvas.getContext('2d');
+const coverCanvas = Object.assign(document.createElement('canvas'), { width: W, height: H }); // plate cut to the person's shape
+const coverCtx = coverCanvas.getContext('2d');
+let maskCanvas = null, maskCtx = null, maskImg = null; // at the segmenter's resolution
+const softCanvas = Object.assign(document.createElement('canvas'), { width: 320, height: 180 });
+const softCtx = softCanvas.getContext('2d');
+// The models read a small copy of the camera picture; the full-size picture is only drawn, never analysed.
+const inCanvas = Object.assign(document.createElement('canvas'), { width: 384, height: 216 });
+const inCtx = inCanvas.getContext('2d', { willReadFrequently: true });
+
+// ---- State ----
+const S = { LOADING: 0, NEED_BG: 1, READY: 2, VANISHING: 3, INVISIBLE: 4, APPEARING: 5 };
+let state = S.LOADING;
+let stateT0 = 0;                 // when the current state started (ms)
+const VANISH_MS = 1200, APPEAR_MS = 1300;
+const EMPTY_FRAC = 0.02;          // below this share of the picture, we treat the room as empty
+let haveBg = false, emptySince = 0;
+let personFrac = 0, personPixels = [], centroid = { x: W / 2, y: H / 2 };
+let mw = 0, mh = 0, binMask = null, dilMask = null, noise = null;
+let joinedFrames = 0, apartFrames = 99, lastTrigger = 0;
+let particles = [];
+
+const debug = window.__vanish = { get state() { return state; }, get personFrac() { return personFrac; },
+  get haveBg() { return haveBg; }, hands: 0, joined: false, frames: 0, delegate: '', error: null, fps: 0, segMs: 0, handMs: 0,
+  get particles() { return particles.length; } };
+
+let lastStatus = '';
+function setStatus(main, sub = '') {
+  const perf = debug.fps ? ` · ${debug.fps} fps (mask ${debug.segMs} ms, hands ${debug.handMs} ms)` : '';
+  const html = `${main}<small>${sub}${perf}</small>`;
+  if (html !== lastStatus) { statusEl.innerHTML = html; lastStatus = html; }
+}
+
+// ---- Models ----
+async function createModels() {
+  const fileset = await FilesetResolver.forVisionTasks('./vendor/wasm');
+  const make = async (delegate) => {
+    const seg = await ImageSegmenter.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: './models/selfie_segmenter.tflite', delegate },
+      runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false,
+    });
+    const hands = await HandLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: './models/hand_landmarker.task', delegate },
+      runningMode: 'VIDEO', numHands: 2,
+    });
+    return { seg, hands };
+  };
+  // CPU is the default: on integrated graphics, reading the mask back from the GPU is the slow part.
+  const delegate = new URLSearchParams(location.search).get('delegate') || 'CPU';
+  debug.delegate = delegate;
+  return make(delegate);
+}
+
+// ---- Camera ----
+async function startCamera(deviceId) {
+  if (video.srcObject) video.srcObject.getTracks().forEach(t => t.stop());
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { width: { ideal: W }, height: { ideal: H }, deviceId: deviceId ? { exact: deviceId } : undefined },
+  });
+  video.srcObject = stream;
+  await video.play();
+  const sel = document.getElementById('cam');
+  const devices = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+  const current = stream.getVideoTracks()[0].getSettings().deviceId;
+  sel.innerHTML = '';
+  devices.forEach((d, i) => sel.add(new Option(d.label || `Camera ${i + 1}`, d.deviceId, false, d.deviceId === current)));
+}
+
+// ---- Mask handling ----
+function makeNoise(w, h) {
+  // Blotchy noise, so the person breaks up in patches instead of fading evenly.
+  const g = 18, grid = new Float32Array((g + 1) * (g + 1)).map(() => Math.random());
+  const n = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const fx = x / w * g, fy = y / h * g, ix = fx | 0, iy = fy | 0, tx = fx - ix, ty = fy - iy;
+    const a = grid[iy * (g + 1) + ix], b = grid[iy * (g + 1) + ix + 1];
+    const c = grid[(iy + 1) * (g + 1) + ix], d = grid[(iy + 1) * (g + 1) + ix + 1];
+    n[y * w + x] = 0.7 * ((a + (b - a) * tx) * (1 - ty) + (c + (d - c) * tx) * ty) + 0.3 * Math.random();
+  }
+  return n;
+}
+
+function readMask(conf, w, h) {
+  if (w !== mw || h !== mh) {
+    mw = w; mh = h;
+    binMask = new Uint8Array(w * h); dilMask = new Uint8Array(w * h); noise = makeNoise(w, h);
+    maskCanvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
+    maskCtx = maskCanvas.getContext('2d');
+    maskImg = maskCtx.createImageData(w, h);
+  }
+  let count = 0, sx = 0, sy = 0;
+  personPixels = [];
+  for (let i = 0; i < conf.length; i++) {
+    const p = conf[i] > 0.35 ? 1 : 0;
+    binMask[i] = p;
+    if (p) { count++; const x = i % w, y = (i / w) | 0; sx += x; sy += y; if ((i * 7919) % 5 === 0) personPixels.push(i); }
+  }
+  personFrac = count / conf.length;
+  if (count) centroid = { x: sx / count / w * W, y: sy / count / h * H };
+  // Grow the mask a little so no outline of the person is left behind.
+  const R = Math.max(2, Math.round(w / 64)), tmp = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let v = 0; for (let k = -R; k <= R && !v; k++) { const xx = x + k; if (xx >= 0 && xx < w && binMask[y * w + xx]) v = 1; }
+    tmp[y * w + x] = v;
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let v = 0; for (let k = -R; k <= R && !v; k++) { const yy = y + k; if (yy >= 0 && yy < h && tmp[yy * w + x]) v = 1; }
+    dilMask[y * w + x] = v;
+  }
+}
+
+// Build the "empty room cut to the person's shape" layer. amount 0 = person fully visible, 1 = fully hidden.
+function buildCover(amount) {
+  const d = maskImg.data, t = amount * 1.25;
+  for (let i = 0; i < dilMask.length; i++) {
+    let a = 0;
+    if (dilMask[i]) { a = (t - noise[i]) / 0.12; a = a < 0 ? 0 : a > 1 ? 1 : a; }
+    d[i * 4 + 3] = a * 255;
+  }
+  maskCtx.putImageData(maskImg, 0, 0);
+  coverCtx.globalCompositeOperation = 'source-over';
+  coverCtx.clearRect(0, 0, W, H);
+  softCtx.clearRect(0, 0, softCanvas.width, softCanvas.height);
+  softCtx.filter = 'blur(1.5px)';                // blur small, then scale up: much cheaper than a full-size blur
+  softCtx.drawImage(maskCanvas, 0, 0, softCanvas.width, softCanvas.height);
+  softCtx.drawImage(maskCanvas, 0, 0, softCanvas.width, softCanvas.height);   // twice: keeps the blurred edge solid
+  softCtx.filter = 'none';
+  coverCtx.drawImage(softCanvas, 0, 0, W, H);
+  coverCtx.globalCompositeOperation = 'source-in';
+  coverCtx.drawImage(bgCanvas, 0, 0);
+}
+
+// ---- Gesture: both palms pressed together ----
+function handsJoined(landmarks) {
+  if (!landmarks || landmarks.length < 2) return false;
+  const palm = (lm) => {
+    const ids = [0, 5, 9, 13, 17]; let x = 0, y = 0;
+    for (const i of ids) { x += lm[i].x * W; y += lm[i].y * H; }
+    const size = Math.hypot((lm[0].x - lm[9].x) * W, (lm[0].y - lm[9].y) * H);
+    return { x: x / 5, y: y / 5, size };
+  };
+  const a = palm(landmarks[0]), b = palm(landmarks[1]);
+  return Math.hypot(a.x - b.x, a.y - b.y) < 1.1 * Math.max(a.size, b.size);
+}
+
+// ---- Crows and feathers ----
+function randomPersonPoint() {
+  if (!personPixels.length) return { x: centroid.x, y: centroid.y };
+  const i = personPixels[(Math.random() * personPixels.length) | 0];
+  return { x: (i % mw + 0.5) / mw * W, y: (((i / mw) | 0) + 0.5) / mh * H };
+}
+
+function spawnVanish() {
+  for (let k = 0; k < 110; k++) {
+    const p = randomPersonPoint();
+    const ang = Math.atan2(p.y - centroid.y, p.x - centroid.x) + (Math.random() - 0.5) * 1.6;
+    const sp = 260 + Math.random() * 520, big = Math.random() < 0.08;
+    particles.push({ kind: 'crow', x: p.x, y: p.y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp - 160,
+      size: big ? 60 + Math.random() * 50 : 10 + Math.random() * 26, flap: Math.random() * 6, flapSpeed: 14 + Math.random() * 10,
+      delay: Math.random() * 0.75, age: 0, life: 1.6 + Math.random() * 1.4 });
+  }
+  for (let k = 0; k < 70; k++) {
+    const p = randomPersonPoint();
+    particles.push({ kind: 'feather', x: p.x, y: p.y, vx: (Math.random() - 0.5) * 320, vy: -80 - Math.random() * 260,
+      size: 8 + Math.random() * 16, rot: Math.random() * 6, spin: (Math.random() - 0.5) * 8,
+      delay: 0.2 + Math.random() * 0.9, age: 0, life: 1.4 + Math.random() * 1.6 });
+  }
+}
+
+function spawnAppear() {
+  for (let k = 0; k < 90; k++) {
+    const target = randomPersonPoint();
+    const ang = Math.random() * Math.PI * 2, dist = 700 + Math.random() * 500;
+    particles.push({ kind: 'homing', sx: target.x + Math.cos(ang) * dist, sy: target.y + Math.sin(ang) * dist * 0.7 - 150,
+      tx: target.x, ty: target.y, x: 0, y: 0, vx: 0, vy: 0,
+      size: 10 + Math.random() * 30, flap: Math.random() * 6, flapSpeed: 14 + Math.random() * 10,
+      delay: Math.random() * 0.45, age: 0, life: 0.7 + Math.random() * 0.4 });
+  }
+}
+
+function drawCrow(x, y, size, vx, vy, flap, alpha) {
+  const dir = vx < 0 ? -1 : 1;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(dir * size, size);
+  ctx.rotate(Math.atan2(vy, Math.abs(vx) + 1) * 0.6);
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = '#0a0a0e';
+  const f = Math.sin(flap), f2 = Math.sin(flap + 0.7);
+  ctx.beginPath(); ctx.ellipse(0, 0, 1, 0.3, 0, 0, Math.PI * 2); ctx.fill();                       // body
+  ctx.beginPath(); ctx.arc(0.95, -0.08, 0.24, 0, Math.PI * 2); ctx.fill();                          // head
+  ctx.beginPath(); ctx.moveTo(1.1, -0.16); ctx.lineTo(1.6, 0); ctx.lineTo(1.1, 0.06); ctx.fill();   // beak
+  ctx.beginPath(); ctx.moveTo(-0.8, -0.1); ctx.lineTo(-1.8, -0.25); ctx.lineTo(-1.6, 0.32); ctx.lineTo(-0.8, 0.12); ctx.fill(); // tail
+  ctx.beginPath(); ctx.moveTo(0.5, 0); ctx.quadraticCurveTo(0.3, -1.3 * f, -0.2, -1.9 * f);         // near wing
+  ctx.lineTo(-0.7, -1.5 * f); ctx.lineTo(-1.0, -0.9 * f); ctx.lineTo(-0.5, 0); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(0.4, 0); ctx.quadraticCurveTo(0.1, -1.0 * f2, -0.4, -1.5 * f2);       // far wing
+  ctx.lineTo(-0.9, -1.0 * f2); ctx.lineTo(-0.5, 0); ctx.fill();
+  ctx.restore();
+}
+
+function drawParticles(dt) {
+  const keep = [];
+  for (const p of particles) {
+    if (p.delay > 0) { p.delay -= dt; keep.push(p); continue; }
+    p.age += dt;
+    if (p.age >= p.life) continue;
+    const k = p.age / p.life;
+    if (p.kind === 'homing') {
+      const e = 1 - Math.pow(1 - k, 2), px = p.x, py = p.y;
+      p.x = p.sx + (p.tx - p.sx) * e; p.y = p.sy + (p.ty - p.sy) * e;
+      p.vx = p.x - px; p.vy = p.y - py;
+      p.flap += p.flapSpeed * dt;
+      drawCrow(p.x, p.y, p.size * (1 - 0.4 * k), p.vx, p.vy, p.flap, Math.min(1, (1 - k) * 4));
+    } else if (p.kind === 'crow') {
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy -= 60 * dt; p.flap += p.flapSpeed * dt;
+      drawCrow(p.x, p.y, p.size * (0.5 + 0.5 * Math.min(1, p.age * 5)), p.vx, p.vy, p.flap, Math.min(1, (1 - k) * 3));
+    } else {
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 420 * dt; p.vx *= 1 - 1.2 * dt; p.rot += p.spin * dt;
+      ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot);
+      ctx.globalAlpha = Math.min(1, (1 - k) * 2.5); ctx.fillStyle = '#0a0a0e';
+      ctx.beginPath(); ctx.ellipse(0, 0, p.size, p.size * 0.16, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+    keep.push(p);
+  }
+  particles = keep;
+}
+
+// ---- State changes ----
+function setState(s, now) { state = s; stateT0 = now; }
+
+function toggle(now) {
+  if (!haveBg) return;
+  if (state !== S.READY && state !== S.INVISIBLE) return;
+  refreshMask(now);                               // the stored mask can be a few frames old
+  if (state === S.READY) { spawnVanish(); setState(S.VANISHING, now); }
+  else { spawnAppear(); setState(S.APPEARING, now); }
+  lastTrigger = now;
+}
+
+function refreshMask(now) {
+  inCtx.drawImage(video, 0, 0, inCanvas.width, inCanvas.height);
+  const res = models.seg.segmentForVideo(inCanvas, now + 0.5);
+  const m = res.confidenceMasks[0];
+  readMask(m.getAsFloat32Array(), m.width, m.height);
+  res.close();
+}
+
+function captureBackground() { bgCtx.drawImage(video, 0, 0, W, H); haveBg = true; }
+
+function requestBackground(now) { haveBg = false; emptySince = 0; particles = []; setState(S.NEED_BG, now); }
+
+// ---- Main loop ----
+let models = null, lastVideoTime = -1, lastNow = performance.now();
+let needMaskNow = false, fpsCount = 0, fpsT0 = performance.now();
+
+function tick() {
+  const now = performance.now(), dt = Math.min(0.05, (now - lastNow) / 1000);
+  lastNow = now;
+  if (!models || video.readyState < 2) return;
+
+  if (video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const n = debug.frames++;
+    fpsCount++;
+    if (now - fpsT0 > 1000) { debug.fps = Math.round(fpsCount * 1000 / (now - fpsT0)); fpsCount = 0; fpsT0 = now; }
+
+    // The models are the expensive part, so they do not run on every frame, and never both on the same frame.
+    const inTransition = state === S.VANISHING || state === S.APPEARING;
+    const segEvery = inTransition ? 2 : state === S.NEED_BG ? 4 : 12;
+    const runSeg = n % segEvery === 0 || needMaskNow;
+    const runHands = !runSeg && n % 6 === 1 && state !== S.NEED_BG && !inTransition;
+    if (runSeg || runHands) inCtx.drawImage(video, 0, 0, inCanvas.width, inCanvas.height);
+
+    if (runSeg) {
+      const t = performance.now();
+      const res = models.seg.segmentForVideo(inCanvas, now);
+      const m = res.confidenceMasks[0];
+      readMask(m.getAsFloat32Array(), m.width, m.height);
+      res.close();
+      needMaskNow = false;
+      debug.segMs = Math.round(performance.now() - t);
+    }
+    if (runHands) {
+      const t = performance.now();
+      const hr = models.hands.detectForVideo(inCanvas, now);
+      debug.handMs = Math.round(performance.now() - t);
+      debug.hands = hr.landmarks.length;
+      const joined = debug.joined = handsJoined(hr.landmarks);
+      if (joined) { joinedFrames++; apartFrames = 0; } else { apartFrames++; if (apartFrames > 1) joinedFrames = 0; }
+      if (joinedFrames === 2 && now - lastTrigger > 2500) toggle(now);   // two checks in a row, about 0.4 s
+    }
+  }
+
+  // Background capture: wait until nobody is in the picture for a moment.
+  if (state === S.NEED_BG) {
+    if (personFrac < EMPTY_FRAC) { if (!emptySince) emptySince = now; if (now - emptySince > 1200) { captureBackground(); setState(S.READY, now); } }
+    else emptySince = 0;
+  }
+
+  const p = (now - stateT0);
+  if (state === S.VANISHING && p >= VANISH_MS) setState(S.INVISIBLE, now);
+  if (state === S.APPEARING && p >= APPEAR_MS) setState(S.READY, now);
+
+  // Picture
+  if (state === S.INVISIBLE) {
+    ctx.drawImage(bgCanvas, 0, 0);
+  } else {
+    ctx.drawImage(video, 0, 0, W, H);
+    if (state === S.VANISHING || state === S.APPEARING) {
+      const k = Math.min(1, (now - stateT0) / (state === S.VANISHING ? VANISH_MS : APPEAR_MS));
+      // Reappearing: stay hidden while the crows fly in, then form.
+      buildCover(state === S.VANISHING ? k : 1 - Math.max(0, (k - 0.45) / 0.55));
+      ctx.drawImage(coverCanvas, 0, 0);
+    }
+  }
+  drawParticles(dt);
+  sendFrame();
+
+  if (state === S.NEED_BG) setStatus('Step out of the picture', personFrac < EMPTY_FRAC ? 'capturing the empty room…' : 'waiting until nobody is in view');
+  else if (state === S.READY) setStatus('Ready', 'press your palms together at your chest to vanish');
+  else if (state === S.INVISIBLE) setStatus('Invisible', 'press your palms together again to come back');
+  else if (state === S.VANISHING) setStatus('Vanishing…');
+  else if (state === S.APPEARING) setStatus('Reappearing…');
+}
+
+// ---- Virtual camera: send the finished picture to the local server, which writes it into "Vanish Cam" ----
+let camAvailable = false, sending = false;
+async function checkCamera() {
+  try { const r = await (await fetch('/status')).json(); camAvailable = r.camera; debug.cam = r; }
+  catch { camAvailable = false; }
+  const el = document.getElementById('camState');
+  el.textContent = camAvailable ? 'Virtual camera "Vanish Cam": on - choose it as the camera in Teams' : 'Virtual camera: off (preview only) - start with ./start.sh';
+  el.className = camAvailable ? 'on' : '';
+}
+function sendFrame() {
+  if (!camAvailable || sending) return;
+  sending = true;
+  out.toBlob(async (blob) => {
+    try { const r = await fetch('/frame', { method: 'POST', body: blob }); if (r.status === 503) camAvailable = false; }
+    catch { camAvailable = false; }
+    sending = false;
+  }, 'image/jpeg', 0.85);
+}
+
+// ---- Controls ----
+document.getElementById('btnToggle').onclick = () => toggle(performance.now());
+document.getElementById('btnBg').onclick = () => requestBackground(performance.now());
+document.getElementById('btnClean').onclick = () => document.body.classList.toggle('clean');
+document.getElementById('cam').onchange = async (e) => { await startCamera(e.target.value); requestBackground(performance.now()); };
+addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'SELECT') return;
+  if (e.code === 'Space') { e.preventDefault(); toggle(performance.now()); }
+  else if (e.key === 'b' || e.key === 'B') requestBackground(performance.now());
+  else if (e.key === 'c' || e.key === 'C' || e.key === 'Escape') {
+    if (e.key === 'Escape') document.body.classList.remove('clean'); else document.body.classList.toggle('clean');
+  }
+});
+debug.toggle = () => toggle(performance.now());
+
+(async () => {
+  try {
+    setStatus('Loading models…');
+    models = await createModels();
+    setStatus('Starting camera…', 'allow camera access when the browser asks');
+    await startCamera();
+    requestBackground(performance.now());
+    // A worker timer drives the loop: unlike requestAnimationFrame it keeps running when this tab is in the background,
+    // which it will be while you are looking at the meeting window.
+    const ticker = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), 33)'], { type: 'text/javascript' })));
+    ticker.onmessage = () => { try { tick(); } catch (e) { console.error(e); } };
+    checkCamera(); setInterval(checkCamera, 3000);
+  } catch (e) {
+    console.error(e);
+    debug.error = String(e);
+    setStatus('Could not start', String(e.message || e));
+  }
+})();
+</script>
+</body>
+</html>
